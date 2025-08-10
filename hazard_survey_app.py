@@ -5,25 +5,47 @@ st.markdown("<style>div.block-container{padding-top: 1rem;}</style>", unsafe_all
 import pandas as pd
 import geopandas as gpd
 import folium
-from streamlit_folium import st_folium
+try:
+    from streamlit_folium import st_folium
+except ImportError:
+    st.error("Missing dependency: streamlit-folium. Install with 'pip install streamlit-folium'.")
+    st.stop()
+
 from shapely.geometry import Point
 from pathlib import Path
 from datetime import datetime, date
 import os, smtplib, re, zipfile
 from email.message import EmailMessage
-from docx import Document
-from fpdf import FPDF
+
+# ----------------- SESSION DEFAULTS (for Performance panel) -----------------
+if "simplify_tol" not in st.session_state:
+    st.session_state["simplify_tol"] = 0.0015  # degrees; higher = faster map, less detail
+if "tooltip_compact" not in st.session_state:
+    st.session_state["tooltip_compact"] = False  # compact tooltip shows only UID + Ward
+
+# ----------------- SAFE SECRET HELPER (for config use) -----------------
+def _safe_secret(key):
+    try:
+        return st.secrets.get(key, "")
+    except Exception:
+        return ""
 
 # ----------------- CONFIG -----------------
-BASE_DIR   = Path(r"C:\Temp\kzn")
+# Portable storage: uses secrets.BASE_DIR if set; otherwise:
+# - Windows: C:\Temp\kzn
+# - Streamlit Cloud / Linux: ./kzn_data
+_base_dir_secret = _safe_secret("BASE_DIR")
+BASE_DIR = Path(_base_dir_secret) if _base_dir_secret else (Path(r"C:\Temp\kzn") if os.name == "nt" else Path.cwd() / "kzn_data")
+
 SAVE_DIR   = BASE_DIR / "Responses"
 MASTER_CSV = BASE_DIR / "all_submissions.csv"
+
 EXCEL_PATH   = Path("RiskAssessmentTool.xlsm")     # Adjust if needed
-GEOJSON_PATH = Path("KZN_wards.geojson")           # Adjust path to your file
+GEOJSON_PATH = Path("KZN_wards.geojson")           # Adjust if needed
 LOGO_PATH = "Logo.png"
 SRK_LOGO_PATH = "SRK_Logo.png"
 
-# Ensure base dirs exist early (create C:\Temp\kzn and subfolders)
+# Ensure base dirs exist early (create folders on both Windows & Cloud)
 for p in (BASE_DIR, SAVE_DIR, MASTER_CSV.parent):
     try:
         p.mkdir(parents=True, exist_ok=True)
@@ -37,6 +59,27 @@ def ensure_save_dir():
 
 def safe_filename(name):
     return re.sub(r'[^A-Za-z0-9_-]', '_', str(name or ""))
+
+# ----------------- STATE RESET HELPERS -----------------
+def reset_form_state():
+    """Clear just the respondent/form-related keys; keep auth and performance prefs."""
+    keys_to_clear = [
+        "name", "district_municipality", "local_municipality",
+        "final_ward", "ward_name", "today", "user_email", "extra_info",
+        "hazards_selected", "custom_hazard", "selected_ward",
+        "files_saved", "active_tab",
+    ]
+    for k in keys_to_clear:
+        st.session_state.pop(k, None)
+
+def clear_all_state():
+    """Clear EVERYTHING, including login; also clear cached data."""
+    st.session_state.clear()
+    try:
+        st.cache_data.clear()
+    except Exception:
+        pass
+    st.rerun()
 
 # ----------------- SECRETS (safe fallback) -----------------
 def _load_secrets():
@@ -75,20 +118,34 @@ def password_protection():
         else:
             st.error("Incorrect password.")
 
-# ----------------- DATA LOAD -----------------
-@st.cache_data(show_spinner=False, ttl=3600)
+# ----------------- DATA LOAD (PERFORMANCE) -----------------
+@st.cache_resource(show_spinner=False)
 def load_hazards_from_excel(path):
-    df = pd.read_excel(path, sheet_name="Hazard information", skiprows=1)
+    import pandas as pd
+    try:
+        df = pd.read_excel(path, sheet_name="Hazard information", skiprows=1, engine="openpyxl")
+    except ImportError:
+        st.error("Missing dependency: openpyxl. Install with `pip install openpyxl`.")
+        raise
     return df.iloc[:, 0].dropna().astype(str).tolist()
 
-@st.cache_data(show_spinner=False, ttl=3600)
+@st.cache_resource(show_spinner=False)
 def load_ward_gdf(path):
     gdf = gpd.read_file(path)
     if gdf.crs is None:
         gdf.set_crs(epsg=4326, inplace=True)
     else:
         gdf = gdf.to_crs(epsg=4326)
+
+    # Spatial index: build once and keep (cache_resource persists)
     _ = gdf.sindex
+
+    # An initial simplified geometry (will be overridden by performance panel)
+    try:
+        gdf["__geom_display__"] = gdf.geometry.simplify(0.0015, preserve_topology=True)
+    except Exception:
+        gdf["__geom_display__"] = gdf.geometry
+
     return gdf
 
 def hazards_source_ui():
@@ -127,16 +184,11 @@ def wards_source_ui():
             st.error("Could not parse uploaded GeoJSON: {}".format(e))
     return None
 
-# ----------- Fixed field mapping for your GeoJSON -----------
-# UID -> UID
-# Ward Name (auto-fill) -> NAMECODE  (e.g., "eThekwini (ETH)")
-# Also keep GRID_ID as a "code" shown in tooltip
-# Local Municipality -> MUNICNAME
-# District -> DISTRICT_N
+# ----------- Field mapping (your GeoJSON) -----------
 FIELD_MAP_FIXED = {
     "uid": "UID",
-    "ward_name": "NAMECODE",     # <- auto-fill uses NAMECODE now
-    "ward_code": "GRID_ID",      # <- used in tooltip only (not auto-fill)
+    "ward_name": "NAMECODE",     # auto-fill uses NAMECODE
+    "ward_code": "GRID_ID",      # tooltip only
     "local_muni": "MUNICNAME",
     "district": "DISTRICT_N",
 }
@@ -150,6 +202,30 @@ def get_attr(row, fld):
         except Exception:
             return None
 
+# ----------------- PERFORMANCE HELPERS -----------------
+def apply_display_geometry(gdf, tol):
+    """Return a copy of gdf with a simplified geometry column for fast map rendering."""
+    gdf_out = gdf.copy()
+    try:
+        gdf_out["__geom_display__"] = gdf_out.geometry.simplify(float(tol), preserve_topology=True)
+    except Exception:
+        gdf_out["__geom_display__"] = gdf_out.geometry
+    return gdf_out
+
+def get_tooltip_fields(gdf, compact=False):
+    """Build tooltip fields list based on compact toggle."""
+    base = [("UID", "UID"), ("NAMECODE", "Ward")]
+    extra = [("GRID_ID", "Code"), ("MUNICNAME", "Local Municipality"), ("DISTRICT_N", "District")]
+    candidates = base if compact else (base + extra)
+
+    fields, aliases, seen = [], [], set()
+    for col, label in candidates:
+        if col in gdf.columns and col not in seen:
+            fields.append(col)
+            aliases.append(label + ":")
+            seen.add(col)
+    return fields, aliases
+
 # ----------------- EMAIL -----------------
 def send_email(subject, body, to_emails, attachments):
     if not email_configured():
@@ -161,7 +237,7 @@ def send_email(subject, body, to_emails, attachments):
         msg["From"] = EMAIL_ADDRESS
         msg["To"] = ", ".join(to_emails)
         msg.set_content(body)
-        for attachment in attachments:
+        for attachment in attachments or []:
             try:
                 with open(attachment, "rb") as f:
                     data = f.read()
@@ -173,6 +249,21 @@ def send_email(subject, body, to_emails, attachments):
             smtp.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
             smtp.send_message(msg)
         st.success("Email sent to {}!".format(to_emails))
+    except smtplib.SMTPAuthenticationError as e:
+        try:
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=30) as smtp:
+                smtp.ehlo()
+                smtp.starttls()
+                smtp.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
+                smtp.send_message(msg)
+            st.success("Email sent to {}! (TLS)".format(to_emails))
+        except smtplib.SMTPAuthenticationError as e2:
+            st.error(
+                "Gmail authentication failed. Use a Google App Password (with 2-Step Verification enabled) "
+                "and ensure EMAIL_ADDRESS matches the account. Details: {}".format(e2)
+            )
+        except Exception as e2:
+            st.error("Failed to send email: {}".format(e2))
     except Exception as e:
         st.error("Failed to send email: {}".format(e))
 
@@ -206,40 +297,79 @@ def save_responses(responses, name, ward_uid, email, date_filled,
     df.to_csv(csv_path, index=False)
     append_to_master_csv(df)
 
-    # DOCX
-    doc = Document()
-    doc.add_heading("KZN Hazard Risk Assessment Survey", 0)
-    meta = [
-        ("Name", name),
-        ("District Municipality", district_municipality),
-        ("Local Municipality", local_municipality),
-        ("UID", ward_uid),
-        ("Ward Name", ward_name),
-        ("Email", email),
-        ("Extra Info", extra_info),
-        ("Date", date_filled),
-    ]
-    for k, v in meta:
-        doc.add_paragraph("{}: {}".format(k, v))
-    for _, row in df.iterrows():
-        doc.add_paragraph("Hazard: {} | Question: {} | Response: {}".format(row["Hazard"], row["Question"], row["Response"]))
-    doc.save(docx_path)
+    # DOCX (optional, lazy import)
+    try:
+        from docx import Document  # lazy import so app runs even if missing
+        doc = Document()
+        doc.add_heading("KZN Hazard Risk Assessment Survey", 0)
+        meta = [
+            ("Name", name),
+            ("District Municipality", district_municipality),
+            ("Local Municipality", local_municipality),
+            ("UID", ward_uid),
+            ("Ward Name", ward_name),
+            ("Email", email),
+            ("Extra Info", extra_info),
+            ("Date", date_filled),
+        ]
+        for k, v in meta:
+            doc.add_paragraph("{}: {}".format(k, v))
+        for _, row in df.iterrows():
+            doc.add_paragraph("Hazard: {} | Question: {} | Response: {}".format(row["Hazard"], row["Question"], row["Response"]))
+        doc.save(str(docx_path))
+    except Exception as e:
+        st.warning("DOCX not created (python-docx missing or failed): {}".format(e))
+        docx_path = None
 
-    # PDF
-    pdf = FPDF()
-    pdf.add_page()
-    pdf.set_font("Arial", "B", 16)
-    pdf.cell(200, 10, txt="KZN Hazard Risk Assessment Survey", ln=True, align="C")
-    pdf.set_font("Arial", size=12)
-    pdf.cell(200, 8, txt="Name: {}".format(name), ln=True)
-    pdf.cell(200, 8, txt="UID: {}".format(ward_uid), ln=True)
-    pdf.cell(200, 8, txt="Ward Name: {}".format(ward_name), ln=True)
-    pdf.cell(200, 8, txt="Email: {}".format(email), ln=True)
-    pdf.cell(200, 8, txt="Date: {}".format(date_filled), ln=True)
-    pdf.ln(4)
-    for _, row in df.iterrows():
-        pdf.multi_cell(0, 8, txt="Hazard: {} | Question: {} | Response: {}".format(row["Hazard"], row["Question"], row["Response"]))
-    pdf.output(str(pdf_path))
+    # PDF (robust, lazy import)
+    try:
+        from fpdf import FPDF  # fpdf2
+        pdf = FPDF()
+        # margins & auto page break
+        pdf.set_margins(12, 12, 12)              # left, top, right (mm)
+        pdf.set_auto_page_break(auto=True, margin=12)
+        pdf.add_page()
+
+        # header
+        pdf.set_font("Arial", "B", 16)           # "Arial" is alias of Helvetica
+        pdf.cell(0, 10, txt="KZN Hazard Risk Assessment Survey", ln=True, align="C")
+
+        pdf.set_font("Arial", size=11)
+        meta_lines = [
+            "Name: {}".format(name),
+            "UID: {}".format(ward_uid),
+            "Ward Name: {}".format(ward_name),
+            "Email: {}".format(email),
+            "Date: {}".format(date_filled),
+            "District Municipality: {}".format(district_municipality),
+            "Local Municipality: {}".format(local_municipality),
+            "Extra Info: {}".format(extra_info),
+        ]
+        for line in meta_lines:
+            pdf.cell(0, 8, txt=str(line or ""), ln=True)
+
+        pdf.ln(2)
+
+        # ensure we start from the left margin before multi_cell
+        pdf.set_x(pdf.l_margin)
+
+        # body
+        for _, row in df.iterrows():
+            hazard   = str(row.get("Hazard", "") or "")
+            question = str(row.get("Question", "") or "")
+            resp     = str(row.get("Response", "") or "")
+
+            # avoid unbreakable ultra-long tokens: insert spaces every 80 chars as a last resort
+            if len(resp) > 120 and " " not in resp[:120]:
+                resp = " ".join([resp[i:i+80] for i in range(0, len(resp), 80)])
+
+            text = "Hazard: {} | Question: {} | Response: {}".format(hazard, question, resp)
+            pdf.multi_cell(0, 7, txt=text)       # width=0 ⇒ full effective width
+
+        pdf.output(str(pdf_path))
+    except Exception as e:
+        st.warning("PDF not created (fpdf/fpdf2 missing or failed): {}".format(e))
+        pdf_path = None
 
     return csv_path, docx_path, pdf_path
 
@@ -249,8 +379,11 @@ def create_zip(local_municipality, files):
     zip_path = SAVE_DIR / zip_name
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zipf:
         for file in files:
-            if file and Path(file).exists():
-                zipf.write(file, os.path.basename(file))
+            try:
+                if file and Path(file).exists():
+                    zipf.write(file, os.path.basename(file))
+            except Exception:
+                pass
     return zip_path
 
 # ----------------- QUESTIONS -----------------
@@ -300,29 +433,24 @@ def build_hazard_questions(hazards_to_ask):
             responses.append({"Hazard": hazard, "Question": cq, "Response": response})
     return responses
 
-# ----------------- MAP DISPLAY -----------------
-def display_map(gdf):
+# ----------------- MAP DISPLAY (PERFORMANCE) -----------------
+def display_map(gdf, compact_tooltip=False):
+    # Use simplified geometry if present
+    gdf_display = gdf
+    if "__geom_display__" in gdf.columns:
+        try:
+            gdf_display = gdf.set_geometry("__geom_display__", drop=False)
+        except Exception:
+            gdf_display = gdf
+
     m = folium.Map(location=[-28.6, 31.0], zoom_start=7)
 
-    # Tooltip uses fields from your file
-    candidates = [
-        ("UID", "UID"),
-        ("NAMECODE", "Ward"),
-        ("GRID_ID", "Code"),
-        ("MUNICNAME", "Local Municipality"),
-        ("DISTRICT_N", "District"),
-    ]
-    fields, aliases, seen = [], [], set()
-    for col, label in candidates:
-        if col in gdf.columns and col not in seen:
-            fields.append(col)
-            aliases.append(label + ":")
-            seen.add(col)
-
+    fields, aliases = get_tooltip_fields(gdf_display, compact=compact_tooltip)
     gj = folium.GeoJson(
-        data=gdf.__geo_interface__,
+        data=gdf_display.__geo_interface__,
         style_function=lambda x: {"fillColor": "#3186cc", "color": "black", "weight": 1, "fillOpacity": 0.35},
         highlight_function=lambda x: {"fillColor": "#ffcc00", "color": "black", "weight": 2, "fillOpacity": 0.65},
+        name="wards",
     )
     if fields and (len(fields) == len(aliases)):
         gj.add_child(folium.GeoJsonTooltip(fields=fields, aliases=aliases, sticky=True))
@@ -360,8 +488,14 @@ def run_survey():
 
     field_map = FIELD_MAP_FIXED
 
-    # Map UI + click-to-fill
-    map_data = display_map(gdf)
+    # Apply current simplification tolerance for fast display
+    tol = st.session_state.get("simplify_tol", 0.0015)
+    gdf_for_map = apply_display_geometry(gdf, tol)
+
+    # Map UI + click-to-fill (compact tooltip optional)
+    map_data = display_map(gdf_for_map, compact_tooltip=st.session_state.get("tooltip_compact", False))
+
+    # Use original (unsimplified) gdf for accurate point-in-polygon
     row = pick_feature_from_click(map_data, gdf)
     if row is not None:
         clicked_uid   = get_attr(row, field_map["uid"])
@@ -430,14 +564,112 @@ def run_survey():
         elif st.session_state.active_tab == "Hazard Risk Evaluation":
             st.subheader("Hazard Risk Evaluation")
             hazards_to_ask = selected + ([custom] if custom else [])
+
+            # Fast path: compact grid input (recommended)
+            use_grid = st.toggle("Use compact table input (faster)", value=True, help="Edit all answers in one table")
+
             with st.form("hazard_form"):
-                responses = build_hazard_questions(hazards_to_ask)
-                col1, col2 = st.columns(2)
-                back = col1.form_submit_button("Back to Respondent Info")
-                submit = col2.form_submit_button("Submit Survey")
-                if back:
-                    st.session_state.active_tab = "Respondent Info"
-                    st.rerun()
+                responses_to_save = None
+
+                if use_grid:
+                    # Build a template table
+                    rows = []
+                    for hz in hazards_to_ask:
+                        rows.append({
+                            "Hazard": hz,
+                            "Occurred": "",
+                            "Trend": "",
+                            "Staff": "",
+                            "Experience": "",
+                            "Equipment": "",
+                            "Funding": "",
+                            "Facilities": "",
+                            "PreventionPlans": "",
+                            "ResponsePlans": "",
+                            "Awareness": "",
+                            "EarlyWarning": "",
+                            "Coordination": "",
+                        })
+                    df_in = pd.DataFrame(rows)
+
+                    options_0to5 = [
+                        "0 - Has not occurred and has no chance of occurrence",
+                        "1 - Has not occurred but there is real potential for occurrence",
+                        "2 - Has occurred but only once",
+                        "3 - Has occurred but only a few times or rarely",
+                        "4 - Has occurred regularly or at least once a year",
+                        "5 - Occurs multiple times during a single year",
+                    ]
+                    trend_opts = [
+                        "0 - Unknown / Not applicable",
+                        "1 - Decreasing",
+                        "2 - Stable",
+                        "3 - Marginally increasing",
+                        "4 - Increasing",
+                        "5 - Increasing rapidly",
+                    ]
+                    likert = ["Strongly Disagree", "Disagree", "Neutral", "Agree", "Strongly Agree"]
+
+                    cfg = {
+                        "Occurred": st.column_config.SelectboxColumn(options=options_0to5, help="Has this hazard occurred in the past?"),
+                        "Trend": st.column_config.SelectboxColumn(options=trend_opts, help="How is the trend changing?"),
+                        "Staff": st.column_config.SelectboxColumn(options=likert),
+                        "Experience": st.column_config.SelectboxColumn(options=likert),
+                        "Equipment": st.column_config.SelectboxColumn(options=likert),
+                        "Funding": st.column_config.SelectboxColumn(options=likert),
+                        "Facilities": st.column_config.SelectboxColumn(options=likert),
+                        "PreventionPlans": st.column_config.SelectboxColumn(options=likert),
+                        "ResponsePlans": st.column_config.SelectboxColumn(options=likert),
+                        "Awareness": st.column_config.SelectboxColumn(options=likert),
+                        "EarlyWarning": st.column_config.SelectboxColumn(options=likert),
+                        "Coordination": st.column_config.SelectboxColumn(options=likert),
+                    }
+
+                    edited = st.data_editor(df_in, num_rows="fixed", use_container_width=True, column_config=cfg, key="grid_editor")
+
+                    col1, col2 = st.columns(2)
+                    back = col1.form_submit_button("Back to Respondent Info")
+                    submit = col2.form_submit_button("Submit Survey")
+
+                    if back:
+                        st.session_state.active_tab = "Respondent Info"
+                        st.rerun()
+
+                    if submit:
+                        responses_to_save = []
+                        for _, r in edited.iterrows():
+                            # Convert the grid back to the same structure as radio-based flow
+                            responses_to_save.append({"Hazard": r["Hazard"], "Question": "Has this hazard occurred in the past?", "Response": r["Occurred"]})
+                            responses_to_save.append({"Hazard": r["Hazard"], "Question": "How is the trend changing?", "Response": r["Trend"]})
+                            for q, col in [
+                                ("Sufficient staff/human resources","Staff"),
+                                ("Experience and special knowledge","Experience"),
+                                ("Equipment availability","Equipment"),
+                                ("Adequate funding/budget allocation","Funding"),
+                                ("Facilities and infrastructure for response","Facilities"),
+                                ("Prevention and mitigation plans","PreventionPlans"),
+                                ("Response and recovery plans","ResponsePlans"),
+                                ("Community awareness and training programs","Awareness"),
+                                ("Early warning systems in place","EarlyWarning"),
+                                ("Coordination with local authorities and partners","Coordination"),
+                            ]:
+                                responses_to_save.append({"Hazard": r["Hazard"], "Question": q, "Response": r[col]})
+
+                else:
+                    # Original radio-based flow (slower but familiar)
+                    responses = build_hazard_questions(hazards_to_ask)
+                    col1, col2 = st.columns(2)
+                    back = col1.form_submit_button("Back to Respondent Info")
+                    submit = col2.form_submit_button("Submit Survey")
+
+                    if back:
+                        st.session_state.active_tab = "Respondent Info"
+                        st.rerun()
+
+                    if submit:
+                        responses_to_save = responses
+
+                # Final submission (common)
                 if submit:
                     if not st.session_state.get("name"):
                         st.error("Please fill in your name.")
@@ -445,7 +677,7 @@ def run_survey():
                         st.error("Please select a ward on the map or enter the UID.")
                     else:
                         csv_file, doc_file, pdf_file = save_responses(
-                            responses,
+                            responses_to_save or [],
                             st.session_state["name"],
                             st.session_state["final_ward"],
                             st.session_state["user_email"],
@@ -483,11 +715,11 @@ def run_survey():
         if csv_file and Path(csv_file).exists():
             with open(csv_file, "rb") as f:
                 st.download_button("Download CSV", f, file_name=os.path.basename(csv_file), mime="text/csv")
-        if doc_file and Path(doc_file).exists():
+        if doc_file and (doc_file is not None) and Path(doc_file).exists():
             with open(doc_file, "rb") as f:
                 st.download_button("Download DOCX", f, file_name=os.path.basename(doc_file),
                                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
-        if pdf_file and Path(pdf_file).exists():
+        if pdf_file and (pdf_file is not None) and Path(pdf_file).exists():
             with open(pdf_file, "rb") as f:
                 st.download_button("Download PDF", f, file_name=os.path.basename(pdf_file), mime="application/pdf")
         if zip_file and Path(zip_file).exists():
@@ -501,6 +733,66 @@ if os.path.exists(LOGO_PATH):
     st.sidebar.image(LOGO_PATH, width=180)
 if os.path.exists(SRK_LOGO_PATH):
     st.sidebar.image(SRK_LOGO_PATH, width=160)
+
+# Performance panel
+with st.sidebar.expander("Performance", expanded=False):
+    st.caption("Tune map speed & UI payload")
+    tol = st.slider(
+        "Boundary simplification (degrees)",
+        min_value=0.0003, max_value=0.0050,
+        value=float(st.session_state.get("simplify_tol", 0.0015)),
+        step=0.0001, format="%.4f",
+        help="Higher = faster map (less boundary detail)"
+    )
+    compact = st.checkbox(
+        "Compact tooltip (UID + Ward only)",
+        value=bool(st.session_state.get("tooltip_compact", False))
+    )
+    if st.button("Apply performance settings"):
+        st.session_state["simplify_tol"] = float(tol)
+        st.session_state["tooltip_compact"] = bool(compact)
+        st.success("Applied: tol {:.4f}, compact tooltip {}".format(tol, compact))
+        st.rerun()
+
+# Environment / versions
+with st.sidebar.expander("Environment", expanded=False):
+    st.caption("Runtime versions")
+    import sys
+    try:
+        import importlib.metadata as m  # Py3.8+
+    except Exception:
+        import importlib_metadata as m  # fallback if needed
+
+    def ver(pkg):
+        try:
+            return m.version(pkg)
+        except Exception:
+            return "not installed"
+
+    st.write("Python", sys.version.split()[0])
+    st.write("streamlit", ver("streamlit"))
+    st.write("geopandas", ver("geopandas"))
+    st.write("folium", ver("folium"))
+    st.write("streamlit-folium", ver("streamlit-folium"))
+    st.write("shapely", ver("shapely"))
+    st.write("pyproj", ver("pyproj"))
+    st.write("fiona", ver("fiona"))
+    st.write("rtree", ver("rtree"))
+    st.write("pandas", ver("pandas"))
+    st.write("python-docx", ver("python-docx"))
+    st.write("fpdf2", ver("fpdf2"))
+    st.write("fpdf", ver("fpdf"))
+
+# Session / reset controls
+with st.sidebar.expander("Session", expanded=False):
+    st.caption("Reset form or clear app state")
+    c1, c2 = st.columns(2)
+    if c1.button("New respondent", key="btn_reset_form"):
+        reset_form_state()
+        st.toast("Form cleared")
+        st.rerun()
+    if c2.button("Clear ALL state", key="btn_clear_all"):
+        clear_all_state()
 
 st.sidebar.markdown(
     "<small><i>Disclaimer: The software is developed by Dingaan Mahlangu and should not be used without prior permission.</i></small>",

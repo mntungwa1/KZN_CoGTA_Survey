@@ -1,47 +1,23 @@
-# KZN Hazard Risk Assessment Survey App
+# KZN_CoGTA_Survey
 
-This repository contains a **Streamlit web application** for conducting hazard risk assessments across wards in KwaZulu-Natal (KZN).  
-The app allows users to select wards interactively from a map, evaluate hazard risks, and export the results in multiple formats (CSV, Excel, Word, PDF, ZIP).
+Interactive Streamlit app for ward-level **Hazard Risk Assessment** in KwaZulu-Natal.  
+Features include a Folium map with click-to-autofill (UID, Ward Name, Municipalities), fast data entry (grid editor), and export to CSV / DOCX / PDF with optional email receipts.
 
----
-
-## **Features**
-- **Password-protected login** using `.env` credentials.
-- **Interactive map** with clickable wards (using `folium` and `streamlit-folium`).
-- **Hazard selection & risk scoring** with custom hazards.
-- **Automatic report generation** in CSV, Excel, Word, and PDF formats.
-- **Email integration** for sending completed surveys.
-- **Downloadable ZIP file** with all report formats.
+## Quick links
+- **Main app file:** `hazard_survey_app.py`
+- **GeoJSON fields expected:** `UID`, `NAMECODE`, `GRID_ID`, `MUNICNAME`, `DISTRICT_N`
+- **Excel hazards sheet:** `RiskAssessmentTool.xlsm` (sheet: `Hazard information`, hazards in first column)
 
 ---
 
-## **Installation**
+## Features
+- 🗺️ Map with simplified geometry for speed (tunable in sidebar).
+- ⚡ Compact table input (toggle) to speed up many responses.
+- 📨 Optional email of a ZIP (CSV/DOCX/PDF) to respondent + admins.
+- 🧰 Admin dashboard to view/download all submissions.
+- 🧹 Session controls (New respondent / Clear ALL state).
+- 🔧 Environment panel shows installed package versions.
 
-### **1. Clone the Repository**
-```bash
-git clone https://github.com/mntungwa1/KZN_Hazard_Survey.git
-cd KZN_Hazard_Survey
-"# KZN_Hazard_Survey" 
-"# KZN_Hazard_Survey" 
+---
 
-# KZN Hazard Risk Assessment Survey
-
-This is a Streamlit-based web application for conducting hazard risk assessments in KZN.
-
-## How to Run Locally
-1. Install Python 3.10 or higher.
-2. Install required packages:
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. Start the app:
-   ```bash
-   streamlit run hazard_survey_app.py
-   ```
-
-## Deploying on Streamlit Cloud
-1. Upload all files to a public GitHub repository.
-2. Go to [Streamlit Cloud](https://streamlit.io/cloud).
-3. Click **New App**, select your repository, and deploy.
-
-[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge.svg)](https://<your-username>-KZN_CoGTA_Survey-main.streamlit.app)
+## Project structure
