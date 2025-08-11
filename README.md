@@ -4,7 +4,7 @@ Interactive Streamlit app for ward-level **Hazard Risk Assessment** in KwaZulu-N
 Features include a Folium map with click-to-autofill (UID, Ward Name, Municipalities), fast data entry (grid editor), and export to CSV / DOCX / PDF with optional email receipts.
 
 ## Quick links
-- **Main app file:** `hazard_survey_app.py`
+- **Main app file:** `hazard_Aug2025.py`
 - **GeoJSON fields expected:** `UID`, `NAMECODE`, `GRID_ID`, `MUNICNAME`, `DISTRICT_N`
 - **Excel hazards sheet:** `RiskAssessmentTool.xlsm` (sheet: `Hazard information`, hazards in first column)
 
